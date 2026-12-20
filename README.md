@@ -47,7 +47,7 @@ Coming soon.
 3. Double-click `docknotes.exe`. The widget appears on the taskbar next to the system tray.
 
 > [!NOTE]
-> Because the standalone executable is not signed with a paid code-signing certificate, Windows SmartScreen may show a warning the first time you run it. Click **More info → Run anyway**, verify the checksum against `SHA256SUMS.txt`, or build it from source below.
+> Because the standalone GitHub executable is not signed with a paid code-signing certificate, Windows SmartScreen may show a warning on first launch, and a few heuristic/ML antivirus engines on VirusTotal may flag it as a false positive (for example, `Suspicious.low.ml.score`). You can verify the file against `SHA256SUMS.txt` or build it from source below. The upcoming Microsoft Store version is signed with Microsoft's certificate and will not have this issue.
 
 ## Usage
 
