@@ -158,6 +158,10 @@ cargo test
 - Typeface: [Geist](https://github.com/vercel/geist-font) by Vercel (SIL Open Font License).
 - Taskbar integration pattern based on [windows-taskbar-audio](https://github.com/vinny/windows-taskbar-audio).
 
+## Support
+
+[![ko-fi](https://ko-fi.com/img/githubbutton_sm.svg)](https://ko-fi.com/J3J51IS0BE)
+
 ## License
 
 [MIT](LICENSE) © 2026 Vinny
