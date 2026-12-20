@@ -2,6 +2,7 @@
 
 [![CI](https://github.com/vinny/DockNotes/actions/workflows/ci.yml/badge.svg)](https://github.com/vinny/DockNotes/actions/workflows/ci.yml)
 [![Release](https://github.com/vinny/DockNotes/actions/workflows/release.yml/badge.svg)](https://github.com/vinny/DockNotes/actions/workflows/release.yml)
+[![VirusTotal](https://img.shields.io/badge/VirusTotal-Scanned_on_Release-394EFF?logo=virustotal&logoColor=white)](https://github.com/vinny/DockNotes/releases/latest)
 
 A small Windows desktop app for keeping quick notes right on the taskbar. Hover over the widget to open your list of notes, click a note to edit it, and keep everything stored locally with AES-256-GCM encryption.
 
