@@ -35,7 +35,11 @@ A small Windows desktop app for keeping quick notes right on the taskbar. Hover 
 ## Installation
 
 ### Option 1: Microsoft Store
-Coming soon.
+Install the signed version directly from the Microsoft Store:
+
+<a href="https://apps.microsoft.com/detail/9mtzjll3qnsf?referrer=appbadge&mode=full" target="_blank" rel="noopener noreferrer">
+	<img src="https://get.microsoft.com/images/en-us%20light.svg" width="200" alt="Get it from Microsoft" />
+</a>
 
 ### Option 2: Standalone executable (GitHub)
 1. Download `docknotes.exe` (or `docknotes-arm64.exe` for Windows on ARM) from the [latest release](https://github.com/vinny/DockNotes/releases/latest).
@@ -47,7 +51,7 @@ Coming soon.
 3. Double-click `docknotes.exe`. The widget appears on the taskbar next to the system tray.
 
 > [!NOTE]
-> Because the standalone GitHub executable is not signed with a paid code-signing certificate, Windows SmartScreen may show a warning on first launch, and a few heuristic/ML antivirus engines on VirusTotal may flag it as a false positive (for example, `Suspicious.low.ml.score`). You can verify the file against `SHA256SUMS.txt` or build it from source below. The upcoming Microsoft Store version is signed with Microsoft's certificate and will not have this issue.
+> Because the standalone GitHub executable is not signed with a paid code-signing certificate, Windows SmartScreen may show a warning on first launch, and a few heuristic/ML antivirus engines on VirusTotal may flag it as a false positive (for example, `Suspicious.low.ml.score`). You can verify the file against `SHA256SUMS.txt` or build it from source below. The Microsoft Store version is signed with Microsoft's certificate and does not have this issue.
 
 ## Usage
 
