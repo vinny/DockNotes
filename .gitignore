@@ -3,6 +3,10 @@
 /dist
 /docknotes.exe
 /docknotes-*.exe
+/*.msix
+/*.msixbundle
+/*.msixupload
+/packaging/msix/stage-*
 /*.old.exe
 /*.new.exe
 /*.pdb
