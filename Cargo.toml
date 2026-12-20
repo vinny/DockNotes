@@ -1,6 +1,6 @@
 [package]
 name = "docknotes"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 description = "Lightweight native Windows 11 edge-docked sticky notes with fan-out hover and AES-256-GCM SQLite storage"
 license = "MIT"

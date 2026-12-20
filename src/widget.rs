@@ -706,14 +706,35 @@ unsafe fn current_anchor_rect() -> RECT {
     })
 }
 
+unsafe fn collapse_deck_immediately() {
+    let hwnd = with_app(|a| {
+        a.deck_hovered = false;
+        a.taskbar_hovered = false;
+        a.tracking_mouse = false;
+        a.taskbar_tracking = false;
+        a.anim_progress = 0.0;
+        a.hover_start = None;
+        a.last_leave = None;
+        a.hovered_note_id = None;
+        a.hovered_header_btn = None;
+        a.dragging_note_id = None;
+        a.hwnd
+    });
+    if !hwnd.is_null() {
+        KillTimer(hwnd, TIMER_ANIM);
+    }
+    redraw_all();
+}
+
 unsafe fn create_and_open_new_note() {
-    let note = notes::create_note(None);
-    refresh_notes();
     let (rc, edge, light) = (
         current_anchor_rect(),
         with_app(|a| a.edge),
         with_app(|a| a.light),
     );
+    let note = notes::create_note(None);
+    refresh_notes();
+    collapse_deck_immediately();
     editor::open_note(note.id, rc, edge, light);
 }
 
@@ -1035,6 +1056,7 @@ unsafe extern "system" fn dock_proc(
                             with_app(|a| a.edge),
                             with_app(|a| a.light),
                         );
+                        collapse_deck_immediately();
                         editor::toggle_search_drawer(rc, edge, light);
                     }
                     ClickAct::StartDrag(note_id, start_y) => {
@@ -1062,6 +1084,7 @@ unsafe extern "system" fn dock_proc(
                             with_app(|a| a.edge),
                             with_app(|a| a.light),
                         );
+                        collapse_deck_immediately();
                         editor::open_note(note_id, rc, edge, light);
                     }
                 }

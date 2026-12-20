@@ -1055,7 +1055,7 @@ pub unsafe fn open_search_drawer(dock_rect: RECT, edge: DockEdge, light: bool) {
     let dpi = GetDpiForWindow(hwnd).max(96);
     let s = |v: i32| v * dpi as i32 / 96;
     let width = s(380);
-    let height = s(440);
+    let height = s(468);
 
     let wa = work_area_for_rect(&dock_rect);
     let margin = s(14);
@@ -1138,7 +1138,7 @@ unsafe fn ensure_search_hwnd() -> HWND {
         0,
         0,
         380,
-        440,
+        468,
         null_mut(),
         null_mut(),
         hinst,
@@ -1255,8 +1255,9 @@ unsafe fn apply_search_layout(width: i32, _height: i32) {
 fn rebuild_search_row_hits(st: &mut SearchState, width: i32) {
     let s = |v: i32| v * st.dpi as i32 / 96;
     st.row_hits.clear();
-    let mut y = s(126);
+    let mut y = s(124);
     let row_h = s(54);
+    let gap = s(6);
     let start = st
         .scroll_offset
         .min(st.results.len().saturating_sub(MAX_SEARCH_VISIBLE));
@@ -1284,7 +1285,7 @@ fn rebuild_search_row_hits(st: &mut SearchState, width: i32) {
                 bottom: y + s(41),
             },
         });
-        y += row_h + s(8);
+        y += row_h + gap;
     }
 }
 
@@ -1695,13 +1696,31 @@ unsafe fn paint_search(hwnd: HWND, hdc: HDC) {
             }
         }
 
-        // Bottom hotkey legend with top rule
-        canvas.fill_round_rect(s(16), h - s(30), w - s(32), 1, 0.0, p.rule, 200);
+        // Subtle 2px scrollbar thumb on the right edge when search results scroll
+        if st.results.len() > MAX_SEARCH_VISIBLE {
+            let start = st
+                .scroll_offset
+                .min(st.results.len().saturating_sub(MAX_SEARCH_VISIBLE));
+            let track_x = w - s(8);
+            let track_top = s(128);
+            let track_h = (s(294) - s(8)).max(s(24));
+            let max_off = (st.results.len() - MAX_SEARCH_VISIBLE) as f32;
+            let ratio = MAX_SEARCH_VISIBLE as f32 / st.results.len() as f32;
+            let thumb_h = ((track_h as f32) * ratio).max(s(20) as f32) as i32;
+            let thumb_y = track_top
+                + (((track_h - thumb_h) as f32) * (start as f32 / max_off.max(1.0))) as i32;
+            canvas.fill_round_rect(track_x, thumb_y, s(2), thumb_h, s(1) as f32, p.muted, 235);
+        }
+
+        // Bottom hotkey legend with crisp solid background & top rule (never overlaps rows)
+        let footer_top = h - s(36);
+        canvas.fill_round_rect(1, footer_top, w - 2, s(35), 0.0, p.paper, 255);
+        canvas.fill_round_rect(s(16), footer_top, w - s(32), 1, 0.0, p.rule, 220);
         canvas.draw_text_layered(
             tr.hotkeys_hint,
             RECT {
                 left: s(12),
-                top: h - s(28),
+                top: footer_top + s(2),
                 right: w - s(12),
                 bottom: h - s(4),
             },

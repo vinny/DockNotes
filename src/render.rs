@@ -500,7 +500,7 @@ pub struct DeckRenderInput<'a> {
     pub drag_current_y: i32,
 }
 
-pub const MAX_VISIBLE_CARDS: usize = 8;
+pub const MAX_VISIBLE_CARDS: usize = 6;
 pub const STAGGER_MS: f32 = 52.0;
 pub const CARD_ANIM_MS: f32 = 210.0;
 
@@ -1099,6 +1099,19 @@ pub unsafe fn draw_dock(
                 alpha,
                 DT_SINGLELINE | DT_VCENTER | DT_CENTER | DT_NOPREFIX,
             );
+        }
+
+        // Subtle 2px archival scrollbar thumb when there are more notes than fit in the deck
+        if inp.notes.len() > MAX_VISIBLE_CARDS {
+            let track_x = sx + sheet_w - s(4);
+            let track_top = rows_top + s(8);
+            let track_h = (visible_rows * row_h - s(16)).max(s(24));
+            let max_off = (inp.notes.len() - MAX_VISIBLE_CARDS) as f32;
+            let ratio = MAX_VISIBLE_CARDS as f32 / inp.notes.len() as f32;
+            let thumb_h = ((track_h as f32) * ratio).max(s(20) as f32) as i32;
+            let thumb_y = track_top
+                + (((track_h - thumb_h) as f32) * (start_idx as f32 / max_off.max(1.0))) as i32;
+            canvas.fill_round_rect(track_x, thumb_y, s(2), thumb_h, s(1) as f32, p.muted, alpha);
         }
 
         DeleteObject(font_hdr);
