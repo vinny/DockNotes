@@ -11,7 +11,7 @@ use crate::i18n::t;
 use crate::{diag, settings, wide};
 use aes_gcm::aead::{Aead, KeyInit};
 use aes_gcm::{Aes256Gcm, Nonce};
-use rand::RngCore;
+use rand::Rng;
 use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File};
@@ -281,26 +281,25 @@ fn load_or_create_key(dir: &Path) -> Result<[u8; 32], String> {
         let sealed = fs::read(&key_path).map_err(|e| format!("failed to read master.key: {e}"))?;
         let mut plain = dpapi_unprotect(&sealed)
             .map_err(|e| format!("failed to decrypt master.key with DPAPI: {e}"))?;
-        if plain.len() != 32 {
-            zeroize_bytes(&mut plain);
-            return Err("master.key has unexpected length; refusing to overwrite".into());
-        }
-        let mut key = [0u8; 32];
-        key.copy_from_slice(&plain);
+        let key: [u8; 32] = match plain.as_slice().try_into() {
+            Ok(k) => k,
+            Err(_) => {
+                zeroize_bytes(&mut plain);
+                return Err("master.key has unexpected length; refusing to overwrite".into());
+            }
+        };
         zeroize_bytes(&mut plain);
         return Ok(key);
     }
 
-    let mut key = [0u8; 32];
-    rand::thread_rng().fill_bytes(&mut key);
+    let key: [u8; 32] = rand::thread_rng().gen();
     let sealed = dpapi_protect(&key)?;
     write_atomic(&key_path, &sealed).map_err(|e| format!("failed to persist master.key: {e}"))?;
     Ok(key)
 }
 
 fn encrypt_text(cipher: &Aes256Gcm, plain: &str) -> Result<Vec<u8>, String> {
-    let mut nonce_bytes = [0u8; NONCE_LEN];
-    rand::thread_rng().fill_bytes(&mut nonce_bytes);
+    let nonce_bytes: [u8; NONCE_LEN] = rand::thread_rng().gen();
     let nonce = Nonce::from_slice(&nonce_bytes);
     let mut ct = cipher
         .encrypt(nonce, plain.as_bytes())
@@ -859,7 +858,7 @@ mod tests {
 
     #[test]
     fn encrypt_decrypt_round_trip_versioned_and_tamper_detection() {
-        let key = [42u8; 32];
+        let key: [u8; 32] = rand::thread_rng().gen();
         let cipher = Aes256Gcm::new_from_slice(&key).unwrap();
         let plain = "Meeting notes — Tuesday 10:00 AM\n- Review PR #14";
         let blob1 = encrypt_text(&cipher, plain).unwrap();
@@ -882,9 +881,9 @@ mod tests {
 
     #[test]
     fn decrypt_supports_legacy_v010_blobs() {
-        let key = [7u8; 32];
+        let key: [u8; 32] = rand::thread_rng().gen();
         let cipher = Aes256Gcm::new_from_slice(&key).unwrap();
-        let nonce_bytes = [3u8; NONCE_LEN];
+        let nonce_bytes: [u8; NONCE_LEN] = rand::thread_rng().gen();
         let ct = cipher
             .encrypt(Nonce::from_slice(&nonce_bytes), b"legacy note".as_slice())
             .unwrap();
@@ -927,7 +926,7 @@ mod tests {
     fn reorder_active_updates_positions_transactionally() {
         let mut conn = Connection::open_in_memory().unwrap();
         init_schema(&conn);
-        let key = [9u8; 32];
+        let key: [u8; 32] = rand::thread_rng().gen();
         let cipher = Aes256Gcm::new_from_slice(&key).unwrap();
         for i in 0..3 {
             let t = encrypt_text(&cipher, &format!("N{i}")).unwrap();
