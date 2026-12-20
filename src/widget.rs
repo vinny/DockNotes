@@ -15,7 +15,9 @@ use crate::i18n::{t, Lang};
 use crate::notes::{self, ExportFormat, Note};
 use crate::render::{self, DeckHit, DeckRenderInput, MAX_VISIBLE_CARDS};
 use crate::settings::{self, DockEdge};
-use crate::{diag, editor, init_com, notify, updater, wide};
+#[cfg(feature = "self-update")]
+use crate::updater;
+use crate::{diag, editor, init_com, notify, shell, wide};
 use std::cell::RefCell;
 use std::mem::{size_of, zeroed};
 use std::ptr::{null, null_mut};
@@ -104,6 +106,9 @@ struct DockApp {
     screen_pos: POINT,
     win_size: (i32, i32),
     current_work_area: RECT,
+    rows_top: i32,
+    row_h: i32,
+    last_taskbar_key: Option<(usize, i32, u32, bool, bool, Vec<u32>)>,
     menu_open: bool,
 }
 
@@ -135,6 +140,9 @@ thread_local! {
         screen_pos: POINT { x: 0, y: 0 },
         win_size: (24, 120),
         current_work_area: RECT { left: 0, top: 0, right: 1920, bottom: 1080 },
+        rows_top: 42,
+        row_h: 58,
+        last_taskbar_key: None,
         menu_open: false,
     });
 }
@@ -200,6 +208,7 @@ pub fn run() {
         render::init_fonts();
         settings::ensure_autostart();
         settings::register_app_id();
+        #[cfg(feature = "self-update")]
         updater::clean_old_binary();
         diag::start();
         notes::init();
@@ -234,7 +243,7 @@ pub fn run() {
                 cbClsExtra: 0,
                 cbWndExtra: 0,
                 hInstance: hinst,
-                hIcon: LoadIconW(hinst, std::ptr::dangling::<u16>()),
+                hIcon: LoadIconW(hinst, std::ptr::without_provenance::<u16>(1)),
                 hCursor: LoadCursorW(null_mut(), IDC_ARROW),
                 hbrBackground: null_mut(),
                 lpszMenuName: null(),
@@ -291,6 +300,12 @@ pub fn run() {
 
         let mut msg: MSG = zeroed();
         while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
+            if msg.message == WM_KEYDOWN
+                && msg.wParam == 0x1B // VK_ESCAPE
+                && editor::handle_escape_if_focused()
+            {
+                continue;
+            }
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
@@ -375,9 +390,19 @@ unsafe fn redraw_and_place_taskbar_widget() {
 
     let size = with_app(|a| {
         a.dpi = dpi;
-        let sz = render::draw_taskbar_widget(w, &a.notes, dpi, tray_h, light, hovered);
-        a.taskbar_size = sz;
-        sz
+        let colors: Vec<u32> = a
+            .notes
+            .iter()
+            .take(5)
+            .map(|n| n.color.accent_rgb())
+            .collect();
+        let key = (a.notes.len(), tray_h, dpi, light, hovered, colors);
+        if a.last_taskbar_key.as_ref() != Some(&key) || a.taskbar_size.0 == 0 {
+            let sz = render::draw_taskbar_widget(w, &a.notes, dpi, tray_h, light, hovered);
+            a.taskbar_size = sz;
+            a.last_taskbar_key = Some(key);
+        }
+        a.taskbar_size
     });
 
     let (width, height) = size;
@@ -460,7 +485,7 @@ unsafe fn add_tray_icon(hwnd: HWND) {
     nid.uID = 1;
     nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
     nid.uCallbackMessage = WM_TRAYICON;
-    nid.hIcon = LoadIconW(hinst, std::ptr::dangling::<u16>());
+    nid.hIcon = LoadIconW(hinst, std::ptr::without_provenance::<u16>(1));
     if nid.hIcon.is_null() {
         nid.hIcon = LoadIconW(null_mut(), IDI_APPLICATION);
     }
@@ -580,7 +605,10 @@ unsafe fn redraw_dock() {
             dragging_note_id: a.dragging_note_id,
             drag_current_y: a.drag_current_y,
         };
-        a.hits = render::draw_dock(hwnd, a.screen_pos, &inp);
+        let out = render::draw_dock(hwnd, a.screen_pos, &inp);
+        a.hits = out.hits;
+        a.rows_top = out.rows_top;
+        a.row_h = out.row_h;
     });
 }
 
@@ -859,9 +887,8 @@ unsafe extern "system" fn dock_proc(
                     a.drag_current_y = y;
                     need_redraw = true;
 
-                    let s = |v: i32| v * a.dpi as i32 / 96;
-                    let cards_top = s(48);
-                    let card_step = s(58);
+                    let cards_top = a.rows_top;
+                    let card_step = a.row_h.max(1);
                     let vis_slot = ((y - cards_top) / card_step)
                         .clamp(0, (a.notes.len().saturating_sub(1)) as i32)
                         as usize;
@@ -1076,9 +1103,14 @@ unsafe extern "system" fn dock_proc(
             }
             0
         }
-        WM_SETTINGCHANGE => {
+        WM_DISPLAYCHANGE | WM_SETTINGCHANGE => {
             let new_light = settings::light_theme();
-            with_app(|a| a.light = new_light);
+            let new_wa = query_target_work_area();
+            with_app(|a| {
+                a.light = new_light;
+                a.current_work_area = new_wa;
+                a.last_taskbar_key = None;
+            });
             redraw_all();
             0
         }
@@ -1402,13 +1434,13 @@ unsafe fn show_context_menu(hwnd: HWND) {
                 let s = folder.to_string_lossy().to_string();
                 settings::set_sync_folder(Some(&s));
                 notes::sync_all_to_folder();
-                updater::open_url(&s);
+                shell::open_local_folder(&folder);
             }
         }
         CMD_SYNC_OPEN => {
             if let Some(folder) = settings::sync_folder() {
                 let _ = std::fs::create_dir_all(&folder);
-                updater::open_url(&folder.to_string_lossy());
+                shell::open_local_folder(&folder);
             }
         }
         CMD_SYNC_DISABLE => {
@@ -1453,7 +1485,7 @@ unsafe fn run_export(fmt: ExportFormat) {
         let body = format!("{}\n{}", tr.export_done_body, path.display());
         let _ = notify::show(tr.export_done_title, &body);
         if let Some(parent) = path.parent() {
-            updater::open_url(&parent.to_string_lossy());
+            shell::open_local_folder(parent);
         }
     }
 }

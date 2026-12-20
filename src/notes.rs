@@ -1,11 +1,11 @@
 //! Encrypted local note store (`rusqlite` + `AES-256-GCM` with key sealed by Windows DPAPI):
 //! - Generates a 256-bit master key on first run, seals it with `CryptProtectData` (user-scoped DPAPI),
-//!   and stores the sealed blob in `%LOCALAPPDATA%\DockNotes\master.key`.
-//! - Stores notes in `%LOCALAPPDATA%\DockNotes\notes.db` with AES-256-GCM encrypted `title` and `body`
-//!   (unique 96-bit random nonce prepended to each ciphertext).
-//! - Supports active deck ordering (`position`), archiving (`archived`), pinning (`pinned`),
-//!   8 curated note colors, search across active & archived notes, export (`.md`, `.txt`, `.docknotes.json`),
-//!   and optional 1-file-per-note plain Markdown sync folder.
+//!   and stores the sealed blob atomically in `%LOCALAPPDATA%\DockNotes\master.key`.
+//! - Stores notes in `%LOCALAPPDATA%\DockNotes\notes.db` with versioned AES-256-GCM encrypted `title`
+//!   and `body` (`b"DN1\0"` + 96-bit random nonce + ciphertext). Legacy v0.1.0 unversioned blobs remain
+//!   readable transparently.
+//! - Uses SQLite transactions for multi-row mutations (`create_note`, `reorder_active`, `seed_english_demo`),
+//!   never silently falls back to plaintext, and never overwrites an existing `master.key` on error.
 
 use crate::i18n::t;
 use crate::{diag, settings, wide};
@@ -14,17 +14,19 @@ use aes_gcm::{Aes256Gcm, Nonce};
 use rand::RngCore;
 use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
-use std::fs;
+use std::fs::{self, File};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
 use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
-use windows_sys::Win32::Foundation::{HLOCAL, LocalFree};
+use windows_sys::Win32::Foundation::{LocalFree, HLOCAL};
 use windows_sys::Win32::Security::Cryptography::{
     CryptProtectData, CryptUnprotectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB,
 };
 
 const NONCE_LEN: usize = 12;
+const CIPHER_MAGIC: &[u8; 4] = b"DN1\0";
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
 #[repr(u8)]
@@ -65,7 +67,6 @@ impl NoteColor {
     }
 
     /// Curated archival stationery pigment (`0xRRGGBB`) for edge ticks, row index bars, and color picker.
-    /// Harmonized for both warm paper (light) and deep carbon (dark) without neon/candy glare.
     pub fn accent_rgb(self) -> u32 {
         match self {
             NoteColor::Gold => 0xC8963E,   // Ochre brass
@@ -126,7 +127,6 @@ impl Note {
         if !trimmed.is_empty() {
             return trimmed.to_string();
         }
-        // Fallback to first non-empty body line stripped of Markdown markers
         for line in self.body.lines() {
             let clean = strip_markdown_inline(line).trim().to_string();
             if !clean.is_empty() {
@@ -161,16 +161,14 @@ impl Note {
 }
 
 pub fn strip_markdown_inline(line: &str) -> String {
-    let s = line
-        .trim_start_matches("# ")
+    line.trim_start_matches("# ")
         .trim_start_matches("## ")
         .trim_start_matches("### ")
         .replace("- [ ] ", "☐ ")
         .replace("- [x] ", "☑ ")
         .replace("- [X] ", "☑ ")
         .replace("**", "")
-        .replace("__", "");
-    s
+        .replace("__", "")
 }
 
 struct Store {
@@ -187,7 +185,35 @@ fn now_unix() -> i64 {
         .unwrap_or(0)
 }
 
+fn zeroize_bytes(buf: &mut [u8]) {
+    for b in buf.iter_mut() {
+        // SAFETY: `b` is a valid, aligned, exclusively borrowed mutable reference.
+        unsafe { std::ptr::write_volatile(b, 0) };
+    }
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+}
+
+fn write_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let tmp = path.with_extension(format!("tmp-{}", std::process::id()));
+    {
+        let mut f = File::create(&tmp)?;
+        f.write_all(data)?;
+        f.sync_all()?;
+    }
+    if let Err(e) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
+    Ok(())
+}
+
 fn dpapi_protect(plain: &[u8]) -> Result<Vec<u8>, String> {
+    // SAFETY: `in_blob` borrows `plain` for the synchronous duration of `CryptProtectData`.
+    // When `ok != 0 && !out_blob.pbData.is_null()`, Windows allocates `cbData` bytes via `LocalAlloc`,
+    // which we copy out and immediately release with `LocalFree`.
     unsafe {
         let in_blob = CRYPT_INTEGER_BLOB {
             cbData: plain.len() as u32,
@@ -218,6 +244,8 @@ fn dpapi_protect(plain: &[u8]) -> Result<Vec<u8>, String> {
 }
 
 fn dpapi_unprotect(sealed: &[u8]) -> Result<Vec<u8>, String> {
+    // SAFETY: `in_blob` borrows `sealed` for the synchronous duration of `CryptUnprotectData`.
+    // Returned plaintext buffer is copied, zeroized before release, and freed with `LocalFree`.
     unsafe {
         let in_blob = CRYPT_INTEGER_BLOB {
             cbData: sealed.len() as u32,
@@ -239,85 +267,106 @@ fn dpapi_unprotect(sealed: &[u8]) -> Result<Vec<u8>, String> {
         if ok == 0 || out_blob.pbData.is_null() {
             return Err("CryptUnprotectData failed".into());
         }
-        let slice = std::slice::from_raw_parts(out_blob.pbData, out_blob.cbData as usize);
+        let slice = std::slice::from_raw_parts_mut(out_blob.pbData, out_blob.cbData as usize);
         let vec = slice.to_vec();
+        zeroize_bytes(slice);
         LocalFree(out_blob.pbData as HLOCAL);
         Ok(vec)
     }
 }
 
-fn load_or_create_key(dir: &Path) -> [u8; 32] {
+fn load_or_create_key(dir: &Path) -> Result<[u8; 32], String> {
     let key_path = dir.join("master.key");
-    if let Ok(sealed) = fs::read(&key_path) {
-        if let Ok(plain) = dpapi_unprotect(&sealed) {
-            if plain.len() == 32 {
-                let mut key = [0u8; 32];
-                key.copy_from_slice(&plain);
-                return key;
-            }
+    if key_path.exists() {
+        let sealed = fs::read(&key_path).map_err(|e| format!("failed to read master.key: {e}"))?;
+        let mut plain = dpapi_unprotect(&sealed)
+            .map_err(|e| format!("failed to decrypt master.key with DPAPI: {e}"))?;
+        if plain.len() != 32 {
+            zeroize_bytes(&mut plain);
+            return Err("master.key has unexpected length; refusing to overwrite".into());
         }
+        let mut key = [0u8; 32];
+        key.copy_from_slice(&plain);
+        zeroize_bytes(&mut plain);
+        return Ok(key);
     }
+
     let mut key = [0u8; 32];
     rand::thread_rng().fill_bytes(&mut key);
-    if let Ok(sealed) = dpapi_protect(&key) {
-        let _ = fs::write(&key_path, sealed);
-    }
-    key
+    let sealed = dpapi_protect(&key)?;
+    write_atomic(&key_path, &sealed).map_err(|e| format!("failed to persist master.key: {e}"))?;
+    Ok(key)
 }
 
-fn encrypt_text(cipher: &Aes256Gcm, plain: &str) -> Vec<u8> {
+fn encrypt_text(cipher: &Aes256Gcm, plain: &str) -> Result<Vec<u8>, String> {
     let mut nonce_bytes = [0u8; NONCE_LEN];
     rand::thread_rng().fill_bytes(&mut nonce_bytes);
     let nonce = Nonce::from_slice(&nonce_bytes);
-    match cipher.encrypt(nonce, plain.as_bytes()) {
-        Ok(mut ct) => {
-            let mut out = Vec::with_capacity(NONCE_LEN + ct.len());
-            out.extend_from_slice(&nonce_bytes);
-            out.append(&mut ct);
-            out
-        }
-        Err(_) => plain.as_bytes().to_vec(),
-    }
+    let mut ct = cipher
+        .encrypt(nonce, plain.as_bytes())
+        .map_err(|_| "AES-256-GCM encryption failed".to_string())?;
+    let mut out = Vec::with_capacity(CIPHER_MAGIC.len() + NONCE_LEN + ct.len());
+    out.extend_from_slice(CIPHER_MAGIC);
+    out.extend_from_slice(&nonce_bytes);
+    out.append(&mut ct);
+    Ok(out)
 }
 
-fn decrypt_text(cipher: &Aes256Gcm, blob: &[u8]) -> String {
+fn decrypt_text(cipher: &Aes256Gcm, blob: &[u8]) -> Result<String, String> {
+    // Versioned v0.2.0+ envelope: b"DN1\0" + 12-byte nonce + ciphertext + GCM tag
+    if let Some(rest) = blob.strip_prefix(CIPHER_MAGIC) {
+        if rest.len() < NONCE_LEN {
+            return Err("truncated encrypted note payload".into());
+        }
+        let (nonce_bytes, ct) = rest.split_at(NONCE_LEN);
+        let nonce = Nonce::from_slice(nonce_bytes);
+        let pt = cipher
+            .decrypt(nonce, ct)
+            .map_err(|_| "AES-256-GCM authentication failed (corrupted or wrong key)".to_string())?;
+        return String::from_utf8(pt).map_err(|_| "decrypted note is not valid UTF-8".into());
+    }
+
+    // Legacy v0.1.0 unversioned envelope: 12-byte nonce + ciphertext + GCM tag
     if blob.len() < NONCE_LEN {
-        return String::from_utf8_lossy(blob).into_owned();
+        return Err("legacy encrypted payload too short".into());
     }
     let (nonce_bytes, ct) = blob.split_at(NONCE_LEN);
     let nonce = Nonce::from_slice(nonce_bytes);
-    match cipher.decrypt(nonce, ct) {
-        Ok(pt) => String::from_utf8_lossy(&pt).into_owned(),
-        Err(_) => String::from_utf8_lossy(blob).into_owned(),
-    }
+    let pt = cipher
+        .decrypt(nonce, ct)
+        .map_err(|_| "AES-256-GCM authentication failed for legacy note".to_string())?;
+    String::from_utf8(pt).map_err(|_| "decrypted legacy note is not valid UTF-8".into())
+}
+
+fn init_schema(conn: &Connection) {
+    let _ = conn.execute_batch(
+        "PRAGMA journal_mode = WAL;
+         PRAGMA synchronous = NORMAL;
+         CREATE TABLE IF NOT EXISTS notes (
+             id INTEGER PRIMARY KEY AUTOINCREMENT,
+             title_enc BLOB NOT NULL,
+             body_enc BLOB NOT NULL,
+             color INTEGER NOT NULL DEFAULT 0,
+             position INTEGER NOT NULL DEFAULT 0,
+             pinned INTEGER NOT NULL DEFAULT 0,
+             archived INTEGER NOT NULL DEFAULT 0,
+             created_at INTEGER NOT NULL,
+             updated_at INTEGER NOT NULL
+         );",
+    );
 }
 
 pub fn init() {
     STORE.get_or_init(|| {
         let dir = diag::app_dir().unwrap_or_else(|| PathBuf::from("."));
         let _ = fs::create_dir_all(&dir);
-        let key = load_or_create_key(&dir);
+        let mut key = load_or_create_key(&dir).expect("load or create DPAPI master key");
         let cipher = Aes256Gcm::new_from_slice(&key).expect("AES-256-GCM key init");
-        let db_path = dir.join("notes.db");
-        let conn = Connection::open(&db_path)
-            .or_else(|_| Connection::open_in_memory())
-            .expect("open SQLite database");
+        zeroize_bytes(&mut key);
 
-        let _ = conn.execute_batch(
-            "PRAGMA journal_mode = WAL;
-             PRAGMA synchronous = NORMAL;
-             CREATE TABLE IF NOT EXISTS notes (
-                 id INTEGER PRIMARY KEY AUTOINCREMENT,
-                 title_enc BLOB NOT NULL,
-                 body_enc BLOB NOT NULL,
-                 color INTEGER NOT NULL DEFAULT 0,
-                 position INTEGER NOT NULL DEFAULT 0,
-                 pinned INTEGER NOT NULL DEFAULT 0,
-                 archived INTEGER NOT NULL DEFAULT 0,
-                 created_at INTEGER NOT NULL,
-                 updated_at INTEGER NOT NULL
-             );",
-        );
+        let db_path = dir.join("notes.db");
+        let conn = Connection::open(&db_path).expect("open SQLite database");
+        init_schema(&conn);
 
         let store = Store { conn, cipher };
         seed_welcome_notes_if_empty(&store);
@@ -340,18 +389,21 @@ fn seed_welcome_notes_if_empty(store: &Store) {
         (tr.tips_note_title, tr.tips_note_body, NoteColor::Sky, 1),
     ];
     for (title, body, color, pos) in samples {
-        let t_enc = encrypt_text(&store.cipher, title);
-        let b_enc = encrypt_text(&store.cipher, body);
-        let _ = store.conn.execute(
-            "INSERT INTO notes (title_enc, body_enc, color, position, pinned, archived, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, 0, 0, ?5, ?5)",
-            params![t_enc, b_enc, color as u8, pos, now],
-        );
+        if let (Ok(t_enc), Ok(b_enc)) = (
+            encrypt_text(&store.cipher, title),
+            encrypt_text(&store.cipher, body),
+        ) {
+            let _ = store.conn.execute(
+                "INSERT INTO notes (title_enc, body_enc, color, position, pinned, archived, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, 0, 0, ?5, ?5)",
+                params![t_enc, b_enc, color as u8, pos, now],
+            );
+        }
     }
 }
 
 /// Replaces the store with 6 realistic, readable English notes across the archival pigment palette.
-/// Useful for screenshots, demos, or starting with curated sample content.
+#[allow(dead_code)]
 pub fn seed_english_demo() -> usize {
     let samples = [
         (
@@ -393,25 +445,36 @@ pub fn seed_english_demo() -> usize {
     ];
 
     with_store(|st| {
-        let _ = st.conn.execute("DELETE FROM notes", []);
+        let Ok(tx) = st.conn.transaction() else {
+            return 0;
+        };
+        let _ = tx.execute("DELETE FROM notes", []);
         let now = now_unix();
         for (pos, (title, body, color, pinned)) in samples.iter().enumerate() {
-            let t_enc = encrypt_text(&st.cipher, title);
-            let b_enc = encrypt_text(&st.cipher, body);
-            let _ = st.conn.execute(
+            let (Ok(t_enc), Ok(b_enc)) = (
+                encrypt_text(&st.cipher, title),
+                encrypt_text(&st.cipher, body),
+            ) else {
+                return 0;
+            };
+            let _ = tx.execute(
                 "INSERT INTO notes (title_enc, body_enc, color, position, pinned, archived, created_at, updated_at)
                  VALUES (?1, ?2, ?3, ?4, ?5, 0, ?6, ?6)",
                 params![t_enc, b_enc, *color as u8, pos as i32, i32::from(*pinned), now],
             );
         }
-        samples.len()
+        if tx.commit().is_ok() {
+            samples.len()
+        } else {
+            0
+        }
     })
 }
 
 fn with_store<R>(f: impl FnOnce(&mut Store) -> R) -> R {
     init();
     let mtx = STORE.get().expect("store initialized");
-    let mut guard = mtx.lock().unwrap();
+    let mut guard = mtx.lock().unwrap_or_else(|e| e.into_inner());
     f(&mut guard)
 }
 
@@ -426,10 +489,33 @@ fn row_to_note(cipher: &Aes256Gcm, row: &rusqlite::Row) -> rusqlite::Result<Note
     let created_at: i64 = row.get(7)?;
     let updated_at: i64 = row.get(8)?;
 
+    let title = match decrypt_text(cipher, &title_blob) {
+        Ok(s) => s,
+        Err(e) => {
+            diag::event("crypto", format!("note #{id} title decrypt failed: {e}"));
+            return Err(rusqlite::Error::InvalidColumnType(
+                1,
+                "title_enc".into(),
+                rusqlite::types::Type::Blob,
+            ));
+        }
+    };
+    let body = match decrypt_text(cipher, &body_blob) {
+        Ok(s) => s,
+        Err(e) => {
+            diag::event("crypto", format!("note #{id} body decrypt failed: {e}"));
+            return Err(rusqlite::Error::InvalidColumnType(
+                2,
+                "body_enc".into(),
+                rusqlite::types::Type::Blob,
+            ));
+        }
+    };
+
     Ok(Note {
         id,
-        title: decrypt_text(cipher, &title_blob),
-        body: decrypt_text(cipher, &body_blob),
+        title,
+        body,
         color: NoteColor::from_u8(color_u8),
         position,
         pinned: pinned != 0,
@@ -439,7 +525,7 @@ fn row_to_note(cipher: &Aes256Gcm, row: &rusqlite::Row) -> rusqlite::Result<Note
     })
 }
 
-/// Returns all active (non-archived) notes ordered by `position ASC, updated_at DESC`.
+/// Returns all active (non-archived) notes ordered by `position ASC, id ASC`.
 pub fn list_active() -> Vec<Note> {
     with_store(|st| {
         let mut stmt = match st.conn.prepare(
@@ -490,7 +576,7 @@ pub fn get_note(id: i64) -> Option<Note> {
     })
 }
 
-/// Creates a new note at the top of the deck (`position = 0`) and shifts existing notes down.
+/// Creates a new note at the top of the deck (`position = 0`) inside a SQLite transaction.
 pub fn create_note(color: Option<NoteColor>) -> Note {
     let note = with_store(|st| {
         let active_count: i64 = st
@@ -499,21 +585,28 @@ pub fn create_note(color: Option<NoteColor>) -> Note {
                 r.get(0)
             })
             .unwrap_or(0);
-        let picked_color =
-            color.unwrap_or_else(|| NoteColor::from_u8((active_count as u8) % 8));
-        let _ = st.conn.execute(
-            "UPDATE notes SET position = position + 1 WHERE archived = 0",
-            [],
-        );
+        let picked_color = color.unwrap_or_else(|| NoteColor::from_u8((active_count as u8) % 8));
         let now = now_unix();
-        let t_enc = encrypt_text(&st.cipher, "");
-        let b_enc = encrypt_text(&st.cipher, "");
-        let _ = st.conn.execute(
-            "INSERT INTO notes (title_enc, body_enc, color, position, pinned, archived, created_at, updated_at)
-             VALUES (?1, ?2, ?3, 0, 0, 0, ?4, ?4)",
-            params![t_enc, b_enc, picked_color as u8, now],
-        );
-        let id = st.conn.last_insert_rowid();
+        let t_enc = encrypt_text(&st.cipher, "").expect("encrypt empty title");
+        let b_enc = encrypt_text(&st.cipher, "").expect("encrypt empty body");
+
+        let id = if let Ok(tx) = st.conn.transaction() {
+            let _ = tx.execute(
+                "UPDATE notes SET position = position + 1 WHERE archived = 0",
+                [],
+            );
+            let _ = tx.execute(
+                "INSERT INTO notes (title_enc, body_enc, color, position, pinned, archived, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, 0, 0, 0, ?4, ?4)",
+                params![t_enc, b_enc, picked_color as u8, now],
+            );
+            let row_id = tx.last_insert_rowid();
+            let _ = tx.commit();
+            row_id
+        } else {
+            0
+        };
+
         Note {
             id,
             title: String::new(),
@@ -526,31 +619,32 @@ pub fn create_note(color: Option<NoteColor>) -> Note {
             updated_at: now,
         }
     });
-    sync_note_to_folder(&note);
+    if note.id > 0 {
+        sync_note_to_folder(&note);
+    }
     note
 }
 
-pub fn update_content(id: i64, title: &str, body: &str) {
-    let updated = with_store(|st| {
+/// Updates title/body in SQLite and syncs to the optional sync folder without a redundant SELECT+decrypt.
+pub fn update_content(note: &Note) {
+    let ok = with_store(|st| {
         let now = now_unix();
-        let t_enc = encrypt_text(&st.cipher, title);
-        let b_enc = encrypt_text(&st.cipher, body);
-        let _ = st.conn.execute(
-            "UPDATE notes SET title_enc = ?1, body_enc = ?2, updated_at = ?3 WHERE id = ?4",
-            params![t_enc, b_enc, now, id],
-        );
-        let cipher = st.cipher.clone();
+        let (Ok(t_enc), Ok(b_enc)) = (
+            encrypt_text(&st.cipher, &note.title),
+            encrypt_text(&st.cipher, &note.body),
+        ) else {
+            diag::event("crypto", format!("encrypt failed for note #{}", note.id));
+            return false;
+        };
         st.conn
-            .query_row(
-                "SELECT id, title_enc, body_enc, color, position, pinned, archived, created_at, updated_at
-                 FROM notes WHERE id = ?1",
-                params![id],
-                |row| row_to_note(&cipher, row),
+            .execute(
+                "UPDATE notes SET title_enc = ?1, body_enc = ?2, updated_at = ?3 WHERE id = ?4",
+                params![t_enc, b_enc, now, note.id],
             )
-            .ok()
+            .is_ok()
     });
-    if let Some(n) = updated {
-        sync_note_to_folder(&n);
+    if ok {
+        sync_note_to_folder(note);
     }
 }
 
@@ -604,16 +698,23 @@ pub fn delete_note(id: i64) {
     remove_note_from_sync_folder(id);
 }
 
-/// Reorders active notes according to `ordered_ids`.
+/// Reorders active notes atomically inside a SQLite transaction.
 pub fn reorder_active(ordered_ids: &[i64]) {
     with_store(|st| {
+        reorder_active_in_conn(&mut st.conn, ordered_ids);
+    });
+}
+
+fn reorder_active_in_conn(conn: &mut Connection, ordered_ids: &[i64]) {
+    if let Ok(tx) = conn.transaction() {
         for (idx, &id) in ordered_ids.iter().enumerate() {
-            let _ = st.conn.execute(
+            let _ = tx.execute(
                 "UPDATE notes SET position = ?1 WHERE id = ?2",
                 params![idx as i32, id],
             );
         }
-    });
+        let _ = tx.commit();
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -623,10 +724,11 @@ pub enum SearchFilter {
     Archived,
 }
 
-pub fn search(query: &str, filter: SearchFilter) -> Vec<Note> {
+/// Filters an already-loaded note slice in memory (avoids re-decrypting SQLite on every keystroke).
+pub fn filter_notes(source: &[Note], query: &str, filter: SearchFilter) -> Vec<Note> {
     let q = query.trim().to_lowercase();
-    list_all()
-        .into_iter()
+    source
+        .iter()
         .filter(|n| match filter {
             SearchFilter::All => true,
             SearchFilter::Active => !n.archived,
@@ -639,6 +741,7 @@ pub fn search(query: &str, filter: SearchFilter) -> Vec<Note> {
                 n.title.to_lowercase().contains(&q) || n.body.to_lowercase().contains(&q)
             }
         })
+        .cloned()
         .collect()
 }
 
@@ -663,9 +766,14 @@ pub fn export_all(format: ExportFormat) -> Result<PathBuf, String> {
             let mut out = String::from("# DockNotes Export\n\n");
             for n in &notes {
                 let status = if n.archived { " [Archived]" } else { "" };
-                out.push_str(&format!("## {}{}\n\n{}\n\n---\n\n", n.display_title(), status, n.body));
+                out.push_str(&format!(
+                    "## {}{}\n\n{}\n\n---\n\n",
+                    n.display_title(),
+                    status,
+                    n.body
+                ));
             }
-            fs::write(&p, out).map_err(|e| e.to_string())?;
+            write_atomic(&p, out.as_bytes()).map_err(|e| e.to_string())?;
             p
         }
         ExportFormat::PlainText => {
@@ -680,20 +788,19 @@ pub fn export_all(format: ExportFormat) -> Result<PathBuf, String> {
                     n.body
                 ));
             }
-            fs::write(&p, out).map_err(|e| e.to_string())?;
+            write_atomic(&p, out.as_bytes()).map_err(|e| e.to_string())?;
             p
         }
         ExportFormat::JsonBundle => {
             let p = export_dir.join(format!("DockNotes-Bundle-{ts}.docknotes.json"));
             let json = serde_json::to_string_pretty(&notes).map_err(|e| e.to_string())?;
-            fs::write(&p, json).map_err(|e| e.to_string())?;
+            write_atomic(&p, json.as_bytes()).map_err(|e| e.to_string())?;
             p
         }
     };
     Ok(path)
 }
 
-/// Writes or updates a plain Markdown file (`note-<id>.md`) in the user's configured sync folder.
 pub fn sync_all_to_folder() {
     let Some(folder) = settings::sync_folder() else {
         return;
@@ -719,14 +826,14 @@ fn write_sync_file(folder: &Path, note: &Note) {
     let file_path = folder.join(format!("note-{:04}.md", note.id));
     if note.archived {
         let _ = fs::remove_file(&file_path);
-        let arch_dir = folder.join("archived");
-        let _ = fs::create_dir_all(&arch_dir);
-        let arch_path = arch_dir.join(format!("note-{:04}.md", note.id));
+        let arch_path = folder
+            .join("archived")
+            .join(format!("note-{:04}.md", note.id));
         let content = format!("# {}\n\n{}\n", note.display_title(), note.body);
-        let _ = fs::write(arch_path, content);
+        let _ = write_atomic(&arch_path, content.as_bytes());
     } else {
         let content = format!("# {}\n\n{}\n", note.display_title(), note.body);
-        let _ = fs::write(file_path, content);
+        let _ = write_atomic(&file_path, content.as_bytes());
     }
 }
 
@@ -751,15 +858,40 @@ mod tests {
     }
 
     #[test]
-    fn encrypt_decrypt_round_trip() {
+    fn encrypt_decrypt_round_trip_versioned_and_tamper_detection() {
         let key = [42u8; 32];
         let cipher = Aes256Gcm::new_from_slice(&key).unwrap();
         let plain = "Meeting notes — Tuesday 10:00 AM\n- Review PR #14";
-        let blob1 = encrypt_text(&cipher, plain);
-        let blob2 = encrypt_text(&cipher, plain);
+        let blob1 = encrypt_text(&cipher, plain).unwrap();
+        let blob2 = encrypt_text(&cipher, plain).unwrap();
+        assert!(blob1.starts_with(CIPHER_MAGIC));
         assert_ne!(blob1, blob2, "random nonce should produce distinct ciphertexts");
-        assert_eq!(decrypt_text(&cipher, &blob1), plain);
-        assert_eq!(decrypt_text(&cipher, &blob2), plain);
+        assert_eq!(decrypt_text(&cipher, &blob1).unwrap(), plain);
+        assert_eq!(decrypt_text(&cipher, &blob2).unwrap(), plain);
+
+        // Tampering with ciphertext must fail authentication instead of returning garbage plaintext
+        let mut tampered = blob1.clone();
+        if let Some(last) = tampered.last_mut() {
+            *last ^= 0xFF;
+        }
+        assert!(decrypt_text(&cipher, &tampered).is_err());
+
+        // Plaintext blob must fail decryption
+        assert!(decrypt_text(&cipher, b"not encrypted").is_err());
+    }
+
+    #[test]
+    fn decrypt_supports_legacy_v010_blobs() {
+        let key = [7u8; 32];
+        let cipher = Aes256Gcm::new_from_slice(&key).unwrap();
+        let nonce_bytes = [3u8; NONCE_LEN];
+        let ct = cipher
+            .encrypt(Nonce::from_slice(&nonce_bytes), b"legacy note".as_slice())
+            .unwrap();
+        let mut legacy = Vec::new();
+        legacy.extend_from_slice(&nonce_bytes);
+        legacy.extend_from_slice(&ct);
+        assert_eq!(decrypt_text(&cipher, &legacy).unwrap(), "legacy note");
     }
 
     #[test]
@@ -785,6 +917,72 @@ mod tests {
             updated_at: 0,
         };
         assert_eq!(note.display_title(), "☐ Check staging deploy");
-        assert_eq!(note.preview_snippet(), "☐ Check staging deploy — Second line");
+        assert_eq!(
+            note.preview_snippet(),
+            "☐ Check staging deploy — Second line"
+        );
+    }
+
+    #[test]
+    fn reorder_active_updates_positions_transactionally() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        init_schema(&conn);
+        let key = [9u8; 32];
+        let cipher = Aes256Gcm::new_from_slice(&key).unwrap();
+        for i in 0..3 {
+            let t = encrypt_text(&cipher, &format!("N{i}")).unwrap();
+            let b = encrypt_text(&cipher, "").unwrap();
+            conn.execute(
+                "INSERT INTO notes (title_enc, body_enc, color, position, pinned, archived, created_at, updated_at)
+                 VALUES (?1, ?2, 0, ?3, 0, 0, 0, 0)",
+                params![t, b, i],
+            )
+            .unwrap();
+        }
+        reorder_active_in_conn(&mut conn, &[3, 1, 2]);
+        let pos3: i32 = conn
+            .query_row("SELECT position FROM notes WHERE id = 3", [], |r| r.get(0))
+            .unwrap();
+        let pos1: i32 = conn
+            .query_row("SELECT position FROM notes WHERE id = 1", [], |r| r.get(0))
+            .unwrap();
+        let pos2: i32 = conn
+            .query_row("SELECT position FROM notes WHERE id = 2", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!((pos3, pos1, pos2), (0, 1, 2));
+    }
+
+    #[test]
+    fn filter_notes_matches_query_and_archive_state() {
+        let notes = vec![
+            Note {
+                id: 1,
+                title: "Standup".into(),
+                body: "Fix updater".into(),
+                color: NoteColor::Gold,
+                position: 0,
+                pinned: false,
+                archived: false,
+                created_at: 0,
+                updated_at: 0,
+            },
+            Note {
+                id: 2,
+                title: "Old memo".into(),
+                body: "Archive updater notes".into(),
+                color: NoteColor::Slate,
+                position: 1,
+                pinned: false,
+                archived: true,
+                created_at: 0,
+                updated_at: 0,
+            },
+        ];
+        assert_eq!(filter_notes(&notes, "updater", SearchFilter::All).len(), 2);
+        assert_eq!(filter_notes(&notes, "updater", SearchFilter::Active).len(), 1);
+        assert_eq!(
+            filter_notes(&notes, "updater", SearchFilter::Archived).len(),
+            1
+        );
     }
 }

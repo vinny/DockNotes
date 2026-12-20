@@ -12,8 +12,8 @@ use windows_sys::Win32::System::SystemInformation::GetLocalTime;
 const MAX_LEN: u64 = 256 * 1024;
 const COPY_LEN: usize = 32 * 1024;
 
-#[cfg_attr(not(feature = "self-update"), allow(dead_code))]
 static LAST: Mutex<Option<HashMap<String, String>>> = Mutex::new(None);
+static WRITE_LOCK: Mutex<()> = Mutex::new(());
 
 pub fn app_dir() -> Option<PathBuf> {
     std::env::var_os("LOCALAPPDATA").map(|d| PathBuf::from(d).join("DockNotes"))
@@ -36,11 +36,10 @@ pub fn start() {
     write(&format!("--- {}", header()));
 }
 
-#[cfg_attr(not(feature = "self-update"), allow(dead_code))]
 pub fn event(key: &str, msg: impl Display) {
     let msg = msg.to_string();
     {
-        let mut last = LAST.lock().unwrap();
+        let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
         let last = last.get_or_insert_with(HashMap::new);
         if last.get(key) == Some(&msg) {
             return;
@@ -55,6 +54,7 @@ pub fn crash(msg: impl Display) {
 }
 
 fn write(line: &str) {
+    let _guard = WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     if cfg!(debug_assertions) {
         eprintln!("{line}");
     }

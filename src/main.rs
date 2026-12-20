@@ -7,6 +7,8 @@ mod notes;
 mod notify;
 mod render;
 mod settings;
+mod shell;
+#[cfg(feature = "self-update")]
 mod updater;
 mod widget;
 
@@ -88,6 +90,11 @@ fn main() {
             }
         }
         Some("--seed-demo") => {
+            let force = std::env::args().any(|a| a == "--force");
+            if !cfg!(debug_assertions) && !force {
+                eprintln!("Refusing to overwrite existing notes in release mode without --force.");
+                std::process::exit(1);
+            }
             let count = notes::seed_english_demo();
             println!("Seeded {count} English sample notes into DockNotes.");
         }

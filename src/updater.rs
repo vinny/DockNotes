@@ -1,20 +1,45 @@
-#![cfg_attr(not(feature = "self-update"), allow(dead_code))]
 //! Checks GitHub Releases for a newer version of `docknotes.exe` using WinHTTP (zero external HTTP crates).
+//! Verifies downloaded binaries against `SHA256SUMS.txt` using Windows CNG (`bcrypt.dll`) before replacing
+//! the running executable.
 
 use crate::i18n::t;
-use crate::{diag, init_com, notify, settings, wide};
+use crate::{diag, init_com, notify, settings, shell, wide};
 use serde::Deserialize;
 use std::ffi::c_void;
 use std::fs;
 use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicBool, Ordering};
 use windows_sys::Win32::Networking::WinHttp::*;
-use windows_sys::Win32::UI::Shell::ShellExecuteW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    MessageBoxW, IDNO, IDYES, MB_ICONINFORMATION, MB_SETFOREGROUND, MB_YESNOCANCEL, SW_SHOWNORMAL,
+    MessageBoxW, IDNO, IDYES, MB_ICONINFORMATION, MB_SETFOREGROUND, MB_YESNOCANCEL,
 };
 
+const MAX_DOWNLOAD_BYTES: usize = 32 * 1024 * 1024;
+const ALLOWED_HOSTS: &[&str] = &[
+    "api.github.com",
+    "github.com",
+    "objects.githubusercontent.com",
+    "release-assets.githubusercontent.com",
+];
+
 static CHECKING: AtomicBool = AtomicBool::new(false);
+
+struct ResetFlag(&'static AtomicBool);
+impl Drop for ResetFlag {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+struct WinHttpHandle(*mut c_void);
+impl Drop for WinHttpHandle {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: `self.0` is a valid WinHTTP handle owned uniquely by this guard.
+            unsafe { WinHttpCloseHandle(self.0) };
+        }
+    }
+}
 
 #[derive(Deserialize, Debug)]
 struct Release {
@@ -24,7 +49,7 @@ struct Release {
     assets: Vec<Asset>,
 }
 
-#[derive(Deserialize, Debug)]
+#[derive(Deserialize, Debug, Clone)]
 struct Asset {
     name: String,
     browser_download_url: String,
@@ -34,14 +59,17 @@ struct Asset {
 pub struct UpdateInfo {
     pub version: String,
     pub html_url: String,
+    pub asset_name: Option<String>,
     pub asset_url: Option<String>,
+    pub sums_url: Option<String>,
 }
 
 pub fn check_in_background(interactive: bool, on_exit_for_restart: fn()) {
-    if CHECKING.swap(true, Ordering::Relaxed) {
+    if CHECKING.swap(true, Ordering::AcqRel) {
         return;
     }
     std::thread::spawn(move || {
+        let _guard = ResetFlag(&CHECKING);
         init_com();
         clean_old_binary();
         if interactive {
@@ -74,7 +102,6 @@ pub fn check_in_background(interactive: bool, on_exit_for_restart: fn()) {
                 }
             }
         }
-        CHECKING.store(false, Ordering::Relaxed);
     });
 }
 
@@ -92,6 +119,7 @@ fn prompt_and_apply(info: &UpdateInfo, on_exit_for_restart: fn()) {
     let msg = tr.update_prompt_install.replace("{ver}", &info.version);
     let text = wide(&msg);
     let title = wide(tr.update_available_title);
+    // SAFETY: `text` and `title` are valid NUL-terminated UTF-16 slices.
     let choice = unsafe {
         MessageBoxW(
             null_mut(),
@@ -101,8 +129,10 @@ fn prompt_and_apply(info: &UpdateInfo, on_exit_for_restart: fn()) {
         )
     };
     if choice == IDYES {
-        if let Some(asset_url) = &info.asset_url {
-            match download_and_replace(asset_url) {
+        if let (Some(asset_name), Some(asset_url), Some(sums_url)) =
+            (&info.asset_name, &info.asset_url, &info.sums_url)
+        {
+            match download_verify_and_replace(asset_name, asset_url, sums_url) {
                 Ok(()) => {
                     let _ = notify::show(tr.update_installed_title, tr.update_installed_body);
                     crate::widget::release_instance_mutex();
@@ -114,23 +144,40 @@ fn prompt_and_apply(info: &UpdateInfo, on_exit_for_restart: fn()) {
                     }
                 }
                 Err(e) => {
-                    diag::event("update", format!("self-update failed: {e}"));
-                    open_url(&info.html_url);
+                    diag::event("update", format!("self-update aborted: {e}"));
+                    shell::open_https_url(&info.html_url);
                 }
             }
         } else {
-            open_url(&info.html_url);
+            shell::open_https_url(&info.html_url);
         }
     } else if choice == IDNO {
-        open_url(&info.html_url);
+        shell::open_https_url(&info.html_url);
     }
 }
 
-fn download_and_replace(url: &str) -> Result<(), String> {
-    let bytes = https_get_url(url)?;
+fn download_verify_and_replace(
+    asset_name: &str,
+    asset_url: &str,
+    sums_url: &str,
+) -> Result<(), String> {
+    let sums_bytes = https_get_url(sums_url)?;
+    let sums_text = String::from_utf8_lossy(&sums_bytes);
+    let expected_hash = parse_sha256sums(&sums_text, asset_name)
+        .ok_or_else(|| format!("SHA256SUMS.txt does not contain an entry for {asset_name}"))?;
+
+    let bytes = https_get_url(asset_url)?;
     if bytes.len() < 4096 || &bytes[0..2] != b"MZ" {
         return Err("downloaded file is not a valid Windows executable".into());
     }
+
+    let actual_hash = sha256_hex(&bytes)?;
+    if !actual_hash.eq_ignore_ascii_case(&expected_hash) {
+        return Err(format!(
+            "SHA-256 mismatch for {asset_name}: expected {expected_hash}, got {actual_hash}"
+        ));
+    }
+
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let tmp = exe.with_extension("new.exe");
     let old = exe.with_extension("old.exe");
@@ -145,47 +192,122 @@ fn download_and_replace(url: &str) -> Result<(), String> {
     Ok(())
 }
 
-pub fn open_url(url: &str) {
-    let op = wide("open");
-    let u = wide(url);
-    unsafe {
-        ShellExecuteW(
-            null_mut(),
-            op.as_ptr(),
-            u.as_ptr(),
-            null(),
-            null(),
-            SW_SHOWNORMAL,
-        );
+pub fn is_valid_repo_slug(repo: &str) -> bool {
+    let mut parts = repo.split('/');
+    let (Some(owner), Some(name), None) = (parts.next(), parts.next(), parts.next()) else {
+        return false;
+    };
+    let valid_part = |p: &str| {
+        !p.is_empty()
+            && p.len() <= 100
+            && p.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    };
+    valid_part(owner) && valid_part(name)
+}
+
+fn is_allowed_host(host: &str) -> bool {
+    let h = host.to_ascii_lowercase();
+    ALLOWED_HOSTS.iter().any(|&allowed| h == allowed)
+}
+
+fn select_asset_for_arch(assets: &[Asset], is_arm64: bool) -> Option<&Asset> {
+    if is_arm64 {
+        assets.iter().find(|a| {
+            let n = a.name.to_ascii_lowercase();
+            n.ends_with(".exe") && n.contains("arm64")
+        })
+    } else {
+        assets.iter().find(|a| {
+            let n = a.name.to_ascii_lowercase();
+            n.ends_with(".exe") && n.contains("docknotes") && !n.contains("arm64")
+        })
     }
 }
 
 pub fn fetch_latest_release(repo: &str) -> Result<Option<UpdateInfo>, String> {
+    if !is_valid_repo_slug(repo) {
+        return Err(format!("invalid GitHub repository slug: {repo}"));
+    }
     let path = format!("/repos/{repo}/releases/latest");
     let body = https_get("api.github.com", &path)?;
-    let rel: Release = serde_json::from_slice(&body)
-        .map_err(|e| format!("invalid GitHub response: {e}"))?;
+    let rel: Release =
+        serde_json::from_slice(&body).map_err(|e| format!("invalid GitHub response: {e}"))?;
 
     let current = env!("CARGO_PKG_VERSION");
     if !is_newer_version(current, &rel.tag_name) {
         return Ok(None);
     }
 
-    let asset_url = rel
+    let picked = select_asset_for_arch(&rel.assets, cfg!(target_arch = "aarch64"));
+    let sums_url = rel
         .assets
         .iter()
-        .find(|a| {
-            let n = a.name.to_ascii_lowercase();
-            n.ends_with(".exe") && (n.contains("docknotes") || n.contains("windows"))
-        })
-        .or_else(|| rel.assets.iter().find(|a| a.name.to_ascii_lowercase().ends_with(".exe")))
+        .find(|a| a.name.eq_ignore_ascii_case("SHA256SUMS.txt"))
         .map(|a| a.browser_download_url.clone());
 
     Ok(Some(UpdateInfo {
         version: rel.tag_name,
         html_url: rel.html_url,
-        asset_url,
+        asset_name: picked.map(|a| a.name.clone()),
+        asset_url: picked.map(|a| a.browser_download_url.clone()),
+        sums_url,
     }))
+}
+
+fn parse_sha256sums(contents: &str, filename: &str) -> Option<String> {
+    for line in contents.lines() {
+        let trimmed = line.trim().trim_start_matches('\u{feff}');
+        if trimmed.is_empty() {
+            continue;
+        }
+        let mut iter = trimmed.split_whitespace();
+        let hash = iter.next()?;
+        let name = iter.next()?.trim_start_matches('*');
+        if hash.len() == 64
+            && hash.bytes().all(|b| b.is_ascii_hexdigit())
+            && name.eq_ignore_ascii_case(filename)
+        {
+            return Some(hash.to_ascii_lowercase());
+        }
+    }
+    None
+}
+
+fn sha256_hex(data: &[u8]) -> Result<String, String> {
+    use windows_sys::Win32::Security::Cryptography::{
+        BCryptCloseAlgorithmProvider, BCryptHash, BCryptOpenAlgorithmProvider,
+        BCRYPT_SHA256_ALGORITHM,
+    };
+
+    let mut alg: *mut c_void = null_mut();
+    // SAFETY: `alg` is written by BCryptOpenAlgorithmProvider and closed unconditionally before return.
+    unsafe {
+        let status = BCryptOpenAlgorithmProvider(&mut alg, BCRYPT_SHA256_ALGORITHM, null(), 0);
+        if status != 0 || alg.is_null() {
+            return Err(format!("BCryptOpenAlgorithmProvider failed: {status:#x}"));
+        }
+        let mut digest = [0u8; 32];
+        let hash_status = BCryptHash(
+            alg,
+            null(),
+            0,
+            data.as_ptr(),
+            data.len() as u32,
+            digest.as_mut_ptr(),
+            digest.len() as u32,
+        );
+        BCryptCloseAlgorithmProvider(alg, 0);
+        if hash_status != 0 {
+            return Err(format!("BCryptHash failed: {hash_status:#x}"));
+        }
+        let mut hex = String::with_capacity(64);
+        for b in digest {
+            use std::fmt::Write as _;
+            let _ = write!(hex, "{b:02x}");
+        }
+        Ok(hex)
+    }
 }
 
 fn https_get_url(url: &str) -> Result<Vec<u8>, String> {
@@ -196,50 +318,60 @@ fn https_get_url(url: &str) -> Result<Vec<u8>, String> {
         Some(idx) => (&rest[..idx], &rest[idx..]),
         None => (rest, "/"),
     };
+    if !is_allowed_host(host) {
+        return Err(format!("disallowed download host: {host}"));
+    }
     https_get(host, path)
 }
 
 fn https_get(host: &str, path: &str) -> Result<Vec<u8>, String> {
+    if !is_allowed_host(host) {
+        return Err(format!("disallowed host: {host}"));
+    }
+    // SAFETY: All WinHTTP handles are owned by `WinHttpHandle` RAII guards and dropped in reverse order.
     unsafe {
         let agent = wide(&format!("DockNotes/{}", env!("CARGO_PKG_VERSION")));
-        let session = WinHttpOpen(
+        let session = WinHttpHandle(WinHttpOpen(
             agent.as_ptr(),
             WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
             null(),
             null(),
             0,
-        );
-        if session.is_null() {
+        ));
+        if session.0.is_null() {
             return Err("WinHttpOpen failed".into());
         }
+        let _ = WinHttpSetTimeouts(session.0, 5000, 5000, 10000, 10000);
 
         let host_w = wide(host);
-        let connect = WinHttpConnect(session, host_w.as_ptr(), INTERNET_DEFAULT_HTTPS_PORT, 0);
-        if connect.is_null() {
-            WinHttpCloseHandle(session);
+        let connect = WinHttpHandle(WinHttpConnect(
+            session.0,
+            host_w.as_ptr(),
+            INTERNET_DEFAULT_HTTPS_PORT,
+            0,
+        ));
+        if connect.0.is_null() {
             return Err("WinHttpConnect failed".into());
         }
 
         let verb = wide("GET");
         let path_w = wide(path);
-        let request = WinHttpOpenRequest(
-            connect,
+        let request = WinHttpHandle(WinHttpOpenRequest(
+            connect.0,
             verb.as_ptr(),
             path_w.as_ptr(),
             null(),
             null(),
             null(),
             WINHTTP_FLAG_SECURE | WINHTTP_FLAG_REFRESH,
-        );
-        if request.is_null() {
-            WinHttpCloseHandle(connect);
-            WinHttpCloseHandle(session);
+        ));
+        if request.0.is_null() {
             return Err("WinHttpOpenRequest failed".into());
         }
 
         let headers = wide("Accept: application/vnd.github+json\r\n");
         let sent = WinHttpSendRequest(
-            request,
+            request.0,
             headers.as_ptr(),
             (headers.len() - 1) as u32,
             null(),
@@ -247,17 +379,14 @@ fn https_get(host: &str, path: &str) -> Result<Vec<u8>, String> {
             0,
             0,
         );
-        if sent == 0 || WinHttpReceiveResponse(request, null_mut()) == 0 {
-            WinHttpCloseHandle(request);
-            WinHttpCloseHandle(connect);
-            WinHttpCloseHandle(session);
+        if sent == 0 || WinHttpReceiveResponse(request.0, null_mut()) == 0 {
             return Err("WinHttpSendRequest/ReceiveResponse failed".into());
         }
 
         let mut status: u32 = 0;
         let mut status_len = std::mem::size_of::<u32>() as u32;
         WinHttpQueryHeaders(
-            request,
+            request.0,
             WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
             null(),
             &mut status as *mut u32 as *mut c_void,
@@ -265,22 +394,19 @@ fn https_get(host: &str, path: &str) -> Result<Vec<u8>, String> {
             null_mut(),
         );
         if status != 200 {
-            WinHttpCloseHandle(request);
-            WinHttpCloseHandle(connect);
-            WinHttpCloseHandle(session);
             return Err(format!("HTTP status {status}"));
         }
 
         let mut out = Vec::new();
         loop {
             let mut avail: u32 = 0;
-            if WinHttpQueryDataAvailable(request, &mut avail) == 0 || avail == 0 {
+            if WinHttpQueryDataAvailable(request.0, &mut avail) == 0 || avail == 0 {
                 break;
             }
             let mut chunk = vec![0u8; avail as usize];
             let mut read: u32 = 0;
             if WinHttpReadData(
-                request,
+                request.0,
                 chunk.as_mut_ptr() as *mut c_void,
                 avail,
                 &mut read,
@@ -291,14 +417,11 @@ fn https_get(host: &str, path: &str) -> Result<Vec<u8>, String> {
             }
             chunk.truncate(read as usize);
             out.extend_from_slice(&chunk);
-            if out.len() > 32 * 1024 * 1024 {
-                break;
+            if out.len() > MAX_DOWNLOAD_BYTES {
+                return Err("downloaded file exceeded maximum allowed size".into());
             }
         }
 
-        WinHttpCloseHandle(request);
-        WinHttpCloseHandle(connect);
-        WinHttpCloseHandle(session);
         Ok(out)
     }
 }
@@ -328,7 +451,51 @@ mod tests {
         assert!(is_newer_version("0.1.0", "v0.1.1"));
         assert!(is_newer_version("0.1.0", "v0.2.0"));
         assert!(is_newer_version("0.9.9", "1.0.0"));
-        assert!(!is_newer_version("0.1.0", "v0.1.0"));
+        assert!(!is_newer_version("0.2.0", "v0.2.0"));
         assert!(!is_newer_version("0.2.0", "v0.1.9"));
+    }
+
+    #[test]
+    fn validates_repo_slugs_and_hosts() {
+        assert!(is_valid_repo_slug("vinny/DockNotes"));
+        assert!(!is_valid_repo_slug("vinny/DockNotes/extra"));
+        assert!(!is_valid_repo_slug("evil.com?foo=bar/repo"));
+        assert!(!is_valid_repo_slug(""));
+        assert!(is_allowed_host("api.github.com"));
+        assert!(is_allowed_host("objects.githubusercontent.com"));
+        assert!(!is_allowed_host("evil.example.com"));
+    }
+
+    #[test]
+    fn selects_matching_architecture_asset() {
+        let assets = vec![
+            Asset {
+                name: "docknotes-arm64.exe".into(),
+                browser_download_url: "https://github.com/a".into(),
+            },
+            Asset {
+                name: "docknotes.exe".into(),
+                browser_download_url: "https://github.com/b".into(),
+            },
+        ];
+        assert_eq!(
+            select_asset_for_arch(&assets, false).map(|a| a.name.as_str()),
+            Some("docknotes.exe")
+        );
+        assert_eq!(
+            select_asset_for_arch(&assets, true).map(|a| a.name.as_str()),
+            Some("docknotes-arm64.exe")
+        );
+    }
+
+    #[test]
+    fn parses_sha256sums_and_hashes_with_cng() {
+        let expected = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+        let text = format!("\u{feff}{expected}  docknotes.exe\n");
+        assert_eq!(
+            parse_sha256sums(&text, "docknotes.exe").as_deref(),
+            Some(expected)
+        );
+        assert_eq!(sha256_hex(b"").unwrap(), expected);
     }
 }

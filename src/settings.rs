@@ -10,7 +10,7 @@ use crate::wide;
 use std::ffi::c_void;
 use std::path::PathBuf;
 use std::ptr::null_mut;
-use windows_sys::Win32::Foundation::ERROR_SUCCESS;
+use windows_sys::Win32::Foundation::{ERROR_MORE_DATA, ERROR_SUCCESS};
 use windows_sys::Win32::System::Registry::*;
 
 const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
@@ -221,8 +221,13 @@ pub fn github_repo() -> String {
         .unwrap_or_else(|| DEFAULT_GITHUB_REPO.to_string())
 }
 
+#[cfg(not(feature = "store"))]
 const NOTIFICATION_ICON: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/icon-64.png"));
 
+#[cfg(feature = "store")]
+pub fn register_app_id() {}
+
+#[cfg(not(feature = "store"))]
 pub fn register_app_id() {
     let key = format!(r"Software\Classes\AppUserModelId\{}", crate::notify::APP_ID);
     write_string(&key, "DisplayName", "DockNotes");
@@ -274,6 +279,8 @@ fn read_string(key: &str, name: &str) -> Option<String> {
 fn read_string_in(root: HKEY, key: &str, name: &str) -> Option<String> {
     let (k, n) = (wide(key), wide(name));
     let mut size = 0u32;
+    // SAFETY: `k` and `n` are NUL-terminated UTF-16 strings valid for the call duration.
+    // Loop handles the rare case where the registry value grows between size query and read.
     unsafe {
         if RegGetValueW(
             root,
@@ -287,21 +294,26 @@ fn read_string_in(root: HKEY, key: &str, name: &str) -> Option<String> {
         {
             return None;
         }
-        let mut buf = vec![0u16; (size as usize).div_ceil(2)];
-        if RegGetValueW(
-            root,
-            k.as_ptr(),
-            n.as_ptr(),
-            RRF_RT_REG_SZ,
-            null_mut(),
-            buf.as_mut_ptr() as *mut c_void,
-            &mut size,
-        ) != ERROR_SUCCESS
-        {
-            return None;
+        for _ in 0..4 {
+            let mut buf = vec![0u16; (size as usize).div_ceil(2).max(1)];
+            let status = RegGetValueW(
+                root,
+                k.as_ptr(),
+                n.as_ptr(),
+                RRF_RT_REG_SZ,
+                null_mut(),
+                buf.as_mut_ptr() as *mut c_void,
+                &mut size,
+            );
+            if status == ERROR_SUCCESS {
+                let len = buf.iter().position(|c| *c == 0).unwrap_or(buf.len());
+                return String::from_utf16(&buf[..len]).ok();
+            }
+            if status != ERROR_MORE_DATA {
+                return None;
+            }
         }
-        let len = buf.iter().position(|c| *c == 0).unwrap_or(buf.len());
-        String::from_utf16(&buf[..len]).ok()
+        None
     }
 }
 

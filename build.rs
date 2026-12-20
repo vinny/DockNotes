@@ -39,11 +39,7 @@ const ICON_SPECS: &[(&str, &str)] = &[
     ("Archive", "archive.svg"),
     ("Bold", "bold.svg"),
     ("Check", "check.svg"),
-    ("ChevronRight", "chevron-right.svg"),
     ("Copy", "copy.svg"),
-    ("Download", "download.svg"),
-    ("EyeOff", "eye-off.svg"),
-    ("FolderSync", "folder-sync.svg"),
     ("GripVertical", "grip-vertical.svg"),
     ("Italic", "italic.svg"),
     ("ListTodo", "list-todo.svg"),
@@ -53,13 +49,12 @@ const ICON_SPECS: &[(&str, &str)] = &[
     ("Pin", "pin.svg"),
     ("Plus", "plus.svg"),
     ("Search", "search.svg"),
-    ("Settings", "settings.svg"),
     ("StickyNote", "sticky-note.svg"),
     ("Trash2", "trash-2.svg"),
     ("X", "x.svg"),
 ];
 
-const ICON_SIZES: &[u32] = &[14, 16, 18, 20, 24, 28, 32];
+const ICON_SIZES: &[u32] = &[14, 16, 18, 20, 24, 32];
 
 fn render_svg_png(tree: &resvg::usvg::Tree, size: u32) -> Vec<u8> {
     let mut pixmap = resvg::tiny_skia::Pixmap::new(size, size).expect("pixmap allocation");
@@ -164,8 +159,7 @@ fn generate_lucide_icons(out_dir: &Path) {
     writeln!(code, "        16..=17 => 16,").unwrap();
     writeln!(code, "        18..=19 => 18,").unwrap();
     writeln!(code, "        20..=22 => 20,").unwrap();
-    writeln!(code, "        23..=26 => 24,").unwrap();
-    writeln!(code, "        27..=30 => 28,").unwrap();
+    writeln!(code, "        23..=28 => 24,").unwrap();
     writeln!(code, "        _ => 32,").unwrap();
     writeln!(code, "    }};").unwrap();
     writeln!(code, "    let data: &'static [u8] = match (icon, sz) {{").unwrap();

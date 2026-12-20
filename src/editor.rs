@@ -41,6 +41,10 @@ const IDC_TITLE_EDIT: usize = 201;
 const IDC_BODY_EDIT: usize = 202;
 const IDC_SEARCH_EDIT: usize = 301;
 
+const TIMER_AUTOSAVE: usize = 10;
+const TIMER_COPIED_FLASH: usize = 11;
+const MAX_SEARCH_VISIBLE: usize = 5;
+
 const EN_CHANGE_CODE: u16 = 0x0300;
 const EM_GETSEL_MSG: u32 = 0x00B0;
 const EM_REPLACESEL_MSG: u32 = 0x00C2;
@@ -74,6 +78,7 @@ struct EditorState {
     hovered_btn: Option<EditorBtn>,
     btn_rects: Vec<(EditorBtn, RECT)>,
     suppress_change: bool,
+    dirty: bool,
     copied_flash_ticks: u8,
 }
 
@@ -94,7 +99,9 @@ struct SearchState {
     light: bool,
     query: String,
     filter: SearchFilter,
+    all_notes: Vec<Note>,
     results: Vec<Note>,
+    scroll_offset: usize,
     tab_rects: [(SearchFilter, RECT); 3],
     close_rect: RECT,
     row_hits: Vec<SearchRowHit>,
@@ -116,6 +123,7 @@ thread_local! {
         hovered_btn: None,
         btn_rects: Vec::new(),
         suppress_change: false,
+        dirty: false,
         copied_flash_ticks: 0,
     }) };
 
@@ -128,7 +136,9 @@ thread_local! {
         light: false,
         query: String::new(),
         filter: SearchFilter::All,
+        all_notes: Vec::new(),
         results: Vec::new(),
+        scroll_offset: 0,
         tab_rects: [
             (SearchFilter::All, RECT { left: 0, top: 0, right: 0, bottom: 0 }),
             (SearchFilter::Active, RECT { left: 0, top: 0, right: 0, bottom: 0 }),
@@ -192,8 +202,61 @@ pub unsafe fn is_any_popup_active() -> bool {
     !fg.is_null() && (fg == ed_hwnd || fg == sr_hwnd)
 }
 
-/// Opens (or focuses) the borderless Note Editor window for `note_id` positioned next to the edge dock.
+/// Closes the focused Editor or Search popup when the user presses Escape (including inside child EDITs).
+pub unsafe fn handle_escape_if_focused() -> bool {
+    let fg = GetForegroundWindow();
+    let ed = with_editor(|e| e.hwnd);
+    let sr = with_search(|s| s.hwnd);
+    if !fg.is_null() && fg == ed && IsWindowVisible(ed) != 0 {
+        flush_pending_save();
+        ShowWindow(ed, SW_HIDE);
+        return true;
+    }
+    if !fg.is_null() && fg == sr && IsWindowVisible(sr) != 0 {
+        ShowWindow(sr, SW_HIDE);
+        return true;
+    }
+    false
+}
+
+unsafe fn work_area_for_rect(rect: &RECT) -> RECT {
+    let hmon = MonitorFromRect(rect, MONITOR_DEFAULTTONEAREST);
+    let mut mi: MONITORINFO = zeroed();
+    mi.cbSize = size_of::<MONITORINFO>() as u32;
+    if GetMonitorInfoW(hmon, &mut mi) != 0 {
+        mi.rcWork
+    } else {
+        RECT {
+            left: 0,
+            top: 0,
+            right: GetSystemMetrics(SM_CXSCREEN),
+            bottom: GetSystemMetrics(SM_CYSCREEN),
+        }
+    }
+}
+
+unsafe fn flush_pending_save() {
+    let pending = try_with_editor(|st| {
+        if st.dirty {
+            st.dirty = false;
+            Some((st.hwnd, st.note.clone()))
+        } else {
+            None
+        }
+    })
+    .flatten();
+    if let Some((hwnd, Some(note))) = pending {
+        if !hwnd.is_null() {
+            KillTimer(hwnd, TIMER_AUTOSAVE);
+        }
+        notes::update_content(&note);
+        crate::widget::refresh_notes();
+    }
+}
+
+/// Opens (or focuses) the borderless Note Editor window for `note_id` positioned on the dock's monitor.
 pub unsafe fn open_note(note_id: i64, dock_rect: RECT, edge: DockEdge, light: bool) {
+    flush_pending_save();
     let Some(note) = notes::get_note(note_id) else {
         return;
     };
@@ -207,27 +270,26 @@ pub unsafe fn open_note(note_id: i64, dock_rect: RECT, edge: DockEdge, light: bo
     let width = s(360);
     let height = s(400);
 
-    let screen_w = GetSystemMetrics(SM_CXSCREEN);
-    let screen_h = GetSystemMetrics(SM_CYSCREEN);
+    let wa = work_area_for_rect(&dock_rect);
     let margin = s(14);
 
     let (x, y) = match edge {
         DockEdge::Taskbar => {
             let cx = (dock_rect.left + dock_rect.right) / 2;
-            let px = (cx - width / 2).clamp(margin, (screen_w - width - margin).max(margin));
+            let px = (cx - width / 2).clamp(wa.left + margin, (wa.right - width - margin).max(wa.left + margin));
             let py = (dock_rect.bottom - height - margin)
-                .clamp(margin, (screen_h - height - margin).max(margin));
+                .clamp(wa.top + margin, (wa.bottom - height - margin).max(wa.top + margin));
             (px, py)
         }
         DockEdge::Right => (
-            (dock_rect.left - width - margin).max(margin),
+            (dock_rect.left - width - margin).max(wa.left + margin),
             ((dock_rect.top + dock_rect.bottom - height) / 2)
-                .clamp(margin, (screen_h - height - margin).max(margin)),
+                .clamp(wa.top + margin, (wa.bottom - height - margin).max(wa.top + margin)),
         ),
         DockEdge::Left => (
-            (dock_rect.right + margin).min(screen_w - width - margin),
+            (dock_rect.right + margin).min((wa.right - width - margin).max(wa.left + margin)),
             ((dock_rect.top + dock_rect.bottom - height) / 2)
-                .clamp(margin, (screen_h - height - margin).max(margin)),
+                .clamp(wa.top + margin, (wa.bottom - height - margin).max(wa.top + margin)),
         ),
     };
 
@@ -533,10 +595,17 @@ pub unsafe fn copy_to_clipboard(hwnd: HWND, text: &str) -> bool {
         return false;
     }
     let ptr = GlobalLock(hmem);
-    if !ptr.is_null() {
-        std::ptr::copy_nonoverlapping(utf16.as_ptr() as *const u8, ptr as *mut u8, bytes);
-        GlobalUnlock(hmem);
-        SetClipboardData(13u32, hmem); // CF_UNICODETEXT = 13
+    if ptr.is_null() {
+        GlobalFree(hmem);
+        CloseClipboard();
+        return false;
+    }
+    std::ptr::copy_nonoverlapping(utf16.as_ptr() as *const u8, ptr as *mut u8, bytes);
+    GlobalUnlock(hmem);
+    if SetClipboardData(13u32, hmem).is_null() {
+        GlobalFree(hmem);
+        CloseClipboard();
+        return false;
     }
     CloseClipboard();
     true
@@ -577,13 +646,31 @@ unsafe extern "system" fn editor_proc(
                     let new_body = normalize_lf(&read_window_text(b_edit));
                     try_with_editor(|st| {
                         if let Some(ref mut note) = st.note {
-                            note.title = new_title.clone();
-                            note.body = new_body.clone();
+                            if note.id == note_id {
+                                note.title = new_title;
+                                note.body = new_body;
+                                st.dirty = true;
+                            }
                         }
                     });
-                    notes::update_content(note_id, &new_title, &new_body);
-                    crate::widget::refresh_notes();
+                    // Debounce SQLite encryption + disk sync for 300ms
+                    SetTimer(hwnd, TIMER_AUTOSAVE, 300, None);
                 }
+            }
+            0
+        }
+        WM_TIMER => {
+            match wparam {
+                TIMER_AUTOSAVE => {
+                    KillTimer(hwnd, TIMER_AUTOSAVE);
+                    flush_pending_save();
+                }
+                TIMER_COPIED_FLASH => {
+                    KillTimer(hwnd, TIMER_COPIED_FLASH);
+                    with_editor(|st| st.copied_flash_ticks = 0);
+                    InvalidateRect(hwnd, null(), 0);
+                }
+                _ => {}
             }
             0
         }
@@ -638,6 +725,7 @@ unsafe extern "system" fn editor_proc(
             0
         }
         WM_CLOSE => {
+            flush_pending_save();
             ShowWindow(hwnd, SW_HIDE);
             0
         }
@@ -653,6 +741,7 @@ unsafe fn handle_editor_button(hwnd: HWND, btn: EditorBtn) {
 
     match btn {
         EditorBtn::Close => {
+            flush_pending_save();
             ShowWindow(hwnd, SW_HIDE);
         }
         EditorBtn::Palette => {
@@ -712,6 +801,7 @@ unsafe fn handle_editor_button(hwnd: HWND, btn: EditorBtn) {
             });
             copy_to_clipboard(hwnd, &text);
             with_editor(|st| st.copied_flash_ticks = 1);
+            SetTimer(hwnd, TIMER_COPIED_FLASH, 1500, None);
             InvalidateRect(hwnd, null(), 0);
         }
         EditorBtn::Archive => {
@@ -967,27 +1057,26 @@ pub unsafe fn open_search_drawer(dock_rect: RECT, edge: DockEdge, light: bool) {
     let width = s(380);
     let height = s(440);
 
-    let screen_w = GetSystemMetrics(SM_CXSCREEN);
-    let screen_h = GetSystemMetrics(SM_CYSCREEN);
+    let wa = work_area_for_rect(&dock_rect);
     let margin = s(14);
 
     let (x, y) = match edge {
         DockEdge::Taskbar => {
             let cx = (dock_rect.left + dock_rect.right) / 2;
-            let px = (cx - width / 2).clamp(margin, (screen_w - width - margin).max(margin));
+            let px = (cx - width / 2).clamp(wa.left + margin, (wa.right - width - margin).max(wa.left + margin));
             let py = (dock_rect.bottom - height - margin)
-                .clamp(margin, (screen_h - height - margin).max(margin));
+                .clamp(wa.top + margin, (wa.bottom - height - margin).max(wa.top + margin));
             (px, py)
         }
         DockEdge::Right => (
-            (dock_rect.left - width - margin).max(margin),
+            (dock_rect.left - width - margin).max(wa.left + margin),
             ((dock_rect.top + dock_rect.bottom - height) / 2)
-                .clamp(margin, (screen_h - height - margin).max(margin)),
+                .clamp(wa.top + margin, (wa.bottom - height - margin).max(wa.top + margin)),
         ),
         DockEdge::Left => (
-            (dock_rect.right + margin).min(screen_w - width - margin),
+            (dock_rect.right + margin).min((wa.right - width - margin).max(wa.left + margin)),
             ((dock_rect.top + dock_rect.bottom - height) / 2)
-                .clamp(margin, (screen_h - height - margin).max(margin)),
+                .clamp(wa.top + margin, (wa.bottom - height - margin).max(wa.top + margin)),
         ),
     };
 
@@ -996,8 +1085,11 @@ pub unsafe fn open_search_drawer(dock_rect: RECT, edge: DockEdge, light: bool) {
         st.light = light;
     });
     apply_search_layout(width, height);
+    let all = notes::list_all();
     with_search(|st| {
-        st.results = notes::search(&st.query, st.filter);
+        st.all_notes = all;
+        st.scroll_offset = 0;
+        st.results = notes::filter_notes(&st.all_notes, &st.query, st.filter);
         rebuild_search_row_hits(st, width);
     });
 
@@ -1011,12 +1103,18 @@ pub unsafe fn open_search_drawer(dock_rect: RECT, edge: DockEdge, light: bool) {
 }
 
 pub unsafe fn refresh_search_if_visible() {
+    let visible = with_search(|st| !st.hwnd.is_null() && IsWindowVisible(st.hwnd) != 0);
+    if !visible {
+        return;
+    }
+    let all = notes::list_all();
     let hwnd = with_search(|st| {
-        if st.hwnd.is_null() || IsWindowVisible(st.hwnd) == 0 {
-            return null_mut();
-        }
         let s = |v: i32| v * st.dpi as i32 / 96;
-        st.results = notes::search(&st.query, st.filter);
+        st.all_notes = all;
+        st.results = notes::filter_notes(&st.all_notes, &st.query, st.filter);
+        st.scroll_offset = st
+            .scroll_offset
+            .min(st.results.len().saturating_sub(MAX_SEARCH_VISIBLE));
         rebuild_search_row_hits(st, s(380));
         st.hwnd
     });
@@ -1159,7 +1257,11 @@ fn rebuild_search_row_hits(st: &mut SearchState, width: i32) {
     st.row_hits.clear();
     let mut y = s(126);
     let row_h = s(54);
-    for note in st.results.iter().take(5) {
+    let start = st
+        .scroll_offset
+        .min(st.results.len().saturating_sub(MAX_SEARCH_VISIBLE));
+    let end = (start + MAX_SEARCH_VISIBLE).min(st.results.len());
+    for note in &st.results[start..end] {
         st.row_hits.push(SearchRowHit {
             note_id: note.id,
             archived: note.archived,
@@ -1212,12 +1314,45 @@ unsafe extern "system" fn search_proc(
                     let q = read_window_text(edit);
                     try_with_search(|st| {
                         st.query = q;
-                        st.results = notes::search(&st.query, st.filter);
+                        st.scroll_offset = 0;
+                        st.results = notes::filter_notes(&st.all_notes, &st.query, st.filter);
                         let s = |v: i32| v * st.dpi as i32 / 96;
                         rebuild_search_row_hits(st, s(380));
                     });
                     InvalidateRect(hwnd, null(), 0);
                 }
+            }
+            0
+        }
+        WM_ACTIVATE => {
+            if (wparam & 0xFFFF) == WA_INACTIVE as usize {
+                ShowWindow(hwnd, SW_HIDE);
+            }
+            0
+        }
+        WM_MOUSEWHEEL => {
+            let delta = ((wparam >> 16) & 0xFFFF) as i16;
+            let scrolled = with_search(|st| {
+                if st.results.len() <= MAX_SEARCH_VISIBLE {
+                    return false;
+                }
+                let max_off = st.results.len() - MAX_SEARCH_VISIBLE;
+                let old = st.scroll_offset;
+                if delta < 0 {
+                    st.scroll_offset = (st.scroll_offset + 1).min(max_off);
+                } else if delta > 0 {
+                    st.scroll_offset = st.scroll_offset.saturating_sub(1);
+                }
+                if st.scroll_offset != old {
+                    let s = |v: i32| v * st.dpi as i32 / 96;
+                    rebuild_search_row_hits(st, s(380));
+                    true
+                } else {
+                    false
+                }
+            });
+            if scrolled {
+                InvalidateRect(hwnd, null(), 0);
             }
             0
         }
@@ -1269,7 +1404,8 @@ unsafe extern "system" fn search_proc(
             if let Some(filter) = tab_clicked {
                 with_search(|st| {
                     st.filter = filter;
-                    st.results = notes::search(&st.query, st.filter);
+                    st.scroll_offset = 0;
+                    st.results = notes::filter_notes(&st.all_notes, &st.query, st.filter);
                     let s = |v: i32| v * st.dpi as i32 / 96;
                     rebuild_search_row_hits(st, s(380));
                 });
@@ -1473,7 +1609,15 @@ unsafe fn paint_search(hwnd: HWND, hdc: HDC) {
                 DT_SINGLELINE | DT_VCENTER | DT_CENTER | DT_NOPREFIX,
             );
         } else {
-            for (idx, (note, hit)) in st.results.iter().zip(st.row_hits.iter()).enumerate() {
+            let start = st
+                .scroll_offset
+                .min(st.results.len().saturating_sub(MAX_SEARCH_VISIBLE));
+            let end = (start + MAX_SEARCH_VISIBLE).min(st.results.len());
+            for (idx, (note, hit)) in st.results[start..end]
+                .iter()
+                .zip(st.row_hits.iter())
+                .enumerate()
+            {
                 let rrc = hit.row_rect;
                 let rw = rrc.right - rrc.left;
                 let rh = rrc.bottom - rrc.top;
