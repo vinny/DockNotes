@@ -1,0 +1,67 @@
+[package]
+name = "docknotes"
+version = "0.1.0"
+edition = "2021"
+description = "Lightweight native Windows 11 edge-docked sticky notes with fan-out hover and AES-256-GCM SQLite storage"
+license = "MIT"
+repository = "https://github.com/vinny/DockNotes"
+
+[[bin]]
+name = "docknotes"
+path = "src/main.rs"
+
+[features]
+# Standard standalone GitHub distribution:
+# - self-update: built-in GitHub Releases updater
+# - taskbar-inject: embeds widget directly into Shell_TrayWnd (Windows 11 taskbar)
+default = ["self-update", "taskbar-inject"]
+self-update = []
+taskbar-inject = []
+# Microsoft Store (MSIX) compliant profile:
+# disables self-update & taskbar injection, uses official Shell_NotifyIconW + edge dock + Store updates
+store = []
+
+[dependencies]
+aes-gcm = "0.10"
+rand = "0.8"
+rusqlite = { version = "0.32", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+windows = { version = "0.58", features = [
+    "Data_Xml_Dom",
+    "Foundation",
+    "UI_Notifications",
+    "Win32_Foundation",
+    "Win32_System_Com",
+] }
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Globalization",
+    "Win32_Graphics_Dwm",
+    "Win32_Graphics_Gdi",
+    "Win32_Networking_WinHttp",
+    "Win32_Security",
+    "Win32_Security_Cryptography",
+    "Win32_System_DataExchange",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
+    "Win32_System_Registry",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+    "Win32_UI_Controls",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[build-dependencies]
+resvg = "0.44"
+winresource = "0.1"
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"

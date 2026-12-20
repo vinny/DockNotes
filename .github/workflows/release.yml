@@ -1,0 +1,95 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    strategy:
+      matrix:
+        include:
+          - target: x86_64-pc-windows-msvc
+            asset_name: docknotes.exe
+          - target: aarch64-pc-windows-msvc
+            asset_name: docknotes-arm64.exe
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - run: cargo test
+      - run: cargo build --release --target ${{ matrix.target }}
+      - name: Stage release binary
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Copy-Item "target\${{ matrix.target }}\release\docknotes.exe" "dist\${{ matrix.asset_name }}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.asset_name }}
+          path: dist/*
+
+  release:
+    needs: build
+    runs-on: windows-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Generate SHA256SUMS.txt and scan with VirusTotal
+        env:
+          VIRUSTOTAL_API_KEY: ${{ secrets.VIRUSTOTAL_API_KEY }}
+        shell: pwsh
+        run: |
+          $files = Get-ChildItem dist\*.exe | Sort-Object Name
+          $checksumLines = @()
+          $tableRows = @()
+
+          foreach ($file in $files) {
+            $hash = (Get-FileHash -Path $file.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+            $checksumLines += "$hash  $($file.Name)"
+
+            $vtUrl = "https://www.virustotal.com/gui/file/$hash"
+            $vtCell = "[View on VirusTotal]($vtUrl)"
+
+            if (-not [string]::IsNullOrWhiteSpace($env:VIRUSTOTAL_API_KEY)) {
+              try {
+                Write-Host "Uploading $($file.Name) to VirusTotal API v3..."
+                $curlOut = curl.exe -sS -X POST "https://www.virustotal.com/api/v3/files" `
+                  -H "x-apikey: $($env:VIRUSTOTAL_API_KEY)" `
+                  -F "file=@$($file.FullName)"
+                Write-Host "VirusTotal response for $($file.Name): $curlOut"
+              } catch {
+                Write-Warning "VirusTotal upload failed for $($file.Name): $_"
+              }
+            } else {
+              Write-Host "VIRUSTOTAL_API_KEY secret is not configured; skipping API upload."
+            }
+
+            $tableRows += "| ``$($file.Name)`` | ``$hash`` | $vtCell |"
+          }
+
+          Set-Content -Path dist\SHA256SUMS.txt -Value $checksumLines -Encoding ascii
+          Get-Content dist\SHA256SUMS.txt
+
+          $notes = @(
+            "### Checksums & VirusTotal",
+            "",
+            "| File | SHA-256 | VirusTotal |",
+            "| :--- | :--- | :--- |"
+          ) + $tableRows
+          $notes | Set-Content -Path release_notes.md -Encoding UTF8
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/*.exe
+            dist/SHA256SUMS.txt
+          body_path: release_notes.md
+          generate_release_notes: true

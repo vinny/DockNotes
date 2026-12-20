@@ -1,0 +1,23 @@
+# Build artifacts and compiled binaries
+/target
+/dist
+/docknotes.exe
+/docknotes-*.exe
+/*.old.exe
+/*.new.exe
+/*.pdb
+
+# Local databases, keys, and logs
+/*.db
+/*.db-wal
+/*.db-shm
+/*.key
+/*.log
+
+# Local development / editor files
+.vscode/
+.idea/
+*.swp
+*.swo
+Thumbs.db
+Desktop.ini
